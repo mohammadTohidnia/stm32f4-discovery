@@ -71,6 +71,9 @@ void Error_Handler(void);
 #define OTG_FS_PowerSwitchOn_GPIO_Port GPIOC
 #define PDM_OUT_Pin GPIO_PIN_3
 #define PDM_OUT_GPIO_Port GPIOC
+#define B1_USER_Pin GPIO_PIN_0
+#define B1_USER_GPIO_Port GPIOA
+#define B1_USER_EXTI_IRQn EXTI0_IRQn
 #define I2S3_WS_Pin GPIO_PIN_4
 #define I2S3_WS_GPIO_Port GPIOA
 #define SPI1_SCK_Pin GPIO_PIN_5
@@ -83,6 +86,14 @@ void Error_Handler(void);
 #define BOOT1_GPIO_Port GPIOB
 #define CLK_IN_Pin GPIO_PIN_10
 #define CLK_IN_GPIO_Port GPIOB
+#define LED_Green_Pin GPIO_PIN_12
+#define LED_Green_GPIO_Port GPIOD
+#define LED_Orange_Pin GPIO_PIN_13
+#define LED_Orange_GPIO_Port GPIOD
+#define LED_Red_Pin GPIO_PIN_14
+#define LED_Red_GPIO_Port GPIOD
+#define LED_Blue_Pin GPIO_PIN_15
+#define LED_Blue_GPIO_Port GPIOD
 #define I2S3_MCK_Pin GPIO_PIN_7
 #define I2S3_MCK_GPIO_Port GPIOC
 #define VBUS_FS_Pin GPIO_PIN_9

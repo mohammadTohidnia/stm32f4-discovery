@@ -22,6 +22,7 @@
 #include "i2c.h"
 #include "i2s.h"
 #include "spi.h"
+#include "tim.h"
 #include "usb_device.h"
 #include "gpio.h"
 
@@ -33,11 +34,18 @@
 
 #include "stm32f4_discovery.h"
 #include "stm32f4_discovery_accelerometer.h"
+#include <string.h> // to use memcpy, strlen, strcmp 
 /* USER CODE END Includes */
 
 /* Private typedef -----------------------------------------------------------*/
 /* USER CODE BEGIN PTD */
-
+// One entry of the command table: the text sent by the PC
+// and the function that executes it
+typedef struct
+{
+  const char *name;
+  void (*handler)(void);
+} command_t;
 /* USER CODE END PTD */
 
 /* Private define ------------------------------------------------------------*/
@@ -49,7 +57,10 @@
 #define SLOW_SIN_FREQ 500
 
 #define SAMPLING_RATE 48000
-#define AUDIO_BUFFER_LENGTH SAMPLING_RATE / SLOW_SIN_FREQ
+#define AUDIO_BUFFER_LENGTH (SAMPLING_RATE / SLOW_SIN_FREQ)
+
+// Size of the buffer used to send messages to the PC
+#define TX_BUFFER_SIZE 128
 
 /* USER CODE END PD */
 
@@ -70,14 +81,24 @@ const uint8_t ISR_FLAG_TIM11 = 0x04;  // Timer 11 Period elapsed
 volatile uint8_t isr_flags = 0;
 
 // Commands that we will receive from the PC
-const uint8_t COMMAND_CHANGE_FREQ[] = "changefreq"; // Change the frequency
-const uint8_t COMMAND_STOP[]        = "stop"; // Go to stop mode
+//const uint8_t COMMAND_CHANGE_FREQ[] = "changefreq"; // Change the frequency
+//const uint8_t COMMAND_STOP[]        = "stop"; // Go to stop mode
 
 // Buffer for command
 static uint8_t line_ready_buffer[LINE_BUFFER_SIZE]; // Stable buffer for main
 
 // Audio buffer
 int16_t buffer_audio[2 * AUDIO_BUFFER_LENGTH];
+
+
+// Needed by send_msg() to check whether USB is ready / busy
+extern USBD_HandleTypeDef hUsbDeviceFS;
+
+//Buffer used by send_message()
+static uint8_t tx_buffer[TX_BUFFER_SIZE];
+
+// 1 if the accelerometer was initialized correctly
+static uint8_t accelero_ok = 0;
 
 /* USER CODE END PV */
 
@@ -94,10 +115,52 @@ void go_to_stop();
 // Helper functions
 void init_codec_and_play();
 
+// Send a message to the PC, using the tx_buffer
+void send_msg(const char *msg);
+void leds_all_off(void);
+
+// We define one function per command 
+void cmd_stop(void);
+void cmd_standby(void);
+void cmd_changefreq(void);
+void cmd_changedut(void);
+void cmd_pwmman(void);
+void cmd_ledpwm(void);
+void cmd_ledman(void);
+void cmd_ledon(void);
+void cmd_ledoff(void);
+void cmd_accon(void);
+void cmd_accoff(void);
+void cmd_mute(void);
+void cmd_unmute(void);
+void cmd_help(void);
+
+
 /* USER CODE END PFP */
 
 /* Private user code ---------------------------------------------------------*/
 /* USER CODE BEGIN 0 */
+
+
+// Command table. handle_new_line() searches this table.
+static const command_t commands[] =
+{
+  {"stop",       cmd_stop},
+  {"standby",    cmd_standby},
+  {"changefreq", cmd_changefreq},
+  {"changedut",  cmd_changedut},
+  {"pwmman",     cmd_pwmman},
+  {"ledpwm",     cmd_ledpwm},
+  {"ledman",     cmd_ledman},
+  {"ledon",      cmd_ledon},
+  {"ledoff",     cmd_ledoff},
+  {"accon",      cmd_accon},
+  {"accoff",     cmd_accoff},
+  {"mute",       cmd_mute},
+  {"unmute",     cmd_unmute},
+  {"help",       cmd_help},
+};
+#define NUM_COMMANDS (sizeof(commands) / sizeof(commands[0]))
 
 /* USER CODE END 0 */
 
@@ -135,8 +198,19 @@ int main(void)
   MX_I2S3_Init();
   MX_SPI1_Init();
   MX_USB_DEVICE_Init();
+  MX_TIM2_Init();
+  MX_TIM10_Init();
+  MX_TIM11_Init();
   /* USER CODE BEGIN 2 */
+  // All user LEDs start OFF
+  leds_all_off();
 
+  // Start the audio codec and the sine wave.
+  // In the template this was only called after waking up from stop mode
+  init_codec_and_play();
+
+  // Initialize the accelerometer (the BSP detects LIS3DSH or LIS302DL)
+  accelero_ok = (BSP_ACCELERO_Init() == ACCELERO_OK);
 
   /* USER CODE END 2 */
 
@@ -263,21 +337,26 @@ void CDC_ReceiveCallBack(uint8_t *buf, uint32_t len)
 */
 void handle_new_line()
 {
-  if (memcmp(line_ready_buffer, COMMAND_CHANGE_FREQ, sizeof(COMMAND_CHANGE_FREQ)) == 0)
+  // Check empty commands
+  if (line_ready_buffer[0] == '\0')
   {
-    // change_freq();
+    return;
   }
 
-  else if (memcmp(line_ready_buffer, COMMAND_STOP, sizeof(COMMAND_STOP)) == 0)
+  // search commands table to find the matching command
+  for (size_t i = 0; i < NUM_COMMANDS; i++)
   {
-    go_to_stop();
+    if (strcmp((const char *)line_ready_buffer, commands[i].name) == 0)
+    {
+      // Found the command, execute it
+      commands[i].handler();
+      return;
+    }
   }
 
-  else
-  {
-    // If we receive an unknown command, we send an error message back to the PC
-    CDC_Transmit_FS((uint8_t*)"Unknown command\r\n", 17);
-  }
+  // If we reach here, the command was not found
+  send_msg("Unknown command. Type 'help' for available commands. \r\n");
+
 }
 
 void init_codec_and_play()
@@ -292,11 +371,65 @@ void init_codec_and_play()
   cs43l22_play(buffer_audio, 2 * AUDIO_BUFFER_LENGTH);
 }
 
+
+/**
+* @brief Send a text message to the PC over USB CDC.
+* Waits (max 50 ms) for the previous message to finish, copies the text
+* into tx_buffer and starts the transmission.
+*/
+void send_msg(const char *msg)
+{
+  USBD_CDC_HandleTypeDef *hcdc = (USBD_CDC_HandleTypeDef *)hUsbDeviceFS.pClassData;
+
+  // USB not connected/configured yet: CDC_Transmit_FS() would crash
+  // (it uses hcdc without checking for NULL), so we just skip the message
+  if (hcdc == NULL)
+  {
+    return;
+  }
+
+  // Wait until the previous transmission is finished, otherwise
+  // CDC_Transmit_FS() returns USBD_BUSY and the message is lost
+  uint32_t start = HAL_GetTick();
+  while (hcdc->TxState != 0)
+  {
+    if (HAL_GetTick() - start > 50)
+    {
+      return; // timeout: the host is not reading, give up
+    }
+  }
+
+  uint16_t len = strlen(msg);
+  if (len > TX_BUFFER_SIZE)
+  {
+    len = TX_BUFFER_SIZE;
+  }
+  memcpy(tx_buffer, msg, len);
+  CDC_Transmit_FS(tx_buffer, len);
+}
+
+void leds_all_off(void)
+{
+  HAL_GPIO_WritePin(GPIOD, LED_Green_Pin | LED_Orange_Pin | LED_Red_Pin | LED_Blue_Pin,
+                    GPIO_PIN_RESET);
+}
+
+
+/**
+* @brief Common reply for commands that are not done yet
+*/
+static void not_implemented(void)
+{
+  send_msg("Not implemented yet\r\n");
+}
+
+
 /**
 * @brief Go to stop mode
 * @retval None
 */
 void go_to_stop()
+
 {
   // TODO: Make sure all user LEDS are off
   // To avoid noise during stop mode
@@ -308,6 +441,7 @@ void go_to_stop()
   // We disable the systick interrupt before going to stop (1ms tick)
   // Otherwise we would be woken up every 1ms
   HAL_SuspendTick();
+  leds_all_off();
 
   HAL_PWR_EnterSTOPMode(PWR_MAINREGULATOR_ON, PWR_SLEEPENTRY_WFI);
 
@@ -323,6 +457,41 @@ void go_to_stop()
 
   init_codec_and_play();
 }
+
+
+// command handlers
+void cmd_stop(void)       { go_to_stop(); }
+void cmd_standby(void)    { not_implemented(); }  
+void cmd_changefreq(void) { not_implemented(); }
+void cmd_changedut(void)  { not_implemented(); }  
+void cmd_pwmman(void)     { not_implemented(); }  
+void cmd_ledpwm(void)     { not_implemented(); }  
+void cmd_ledman(void)     { not_implemented(); }  
+void cmd_ledon(void)      { not_implemented(); }  
+void cmd_ledoff(void)     { not_implemented(); }  
+void cmd_accon(void)      { not_implemented(); }  
+void cmd_accoff(void)     { not_implemented(); }  
+void cmd_mute(void)       { not_implemented(); }  
+void cmd_unmute(void)     { not_implemented(); }  
+
+/**
+* @brief [Step 2] Print the list of available commands
+*/
+void cmd_help(void)
+{
+  send_msg("Available commands:\r\n");
+  for (uint32_t i = 0; i < NUM_COMMANDS; i++)
+  {
+    send_msg("  ");
+    send_msg(commands[i].name);
+    send_msg("\r\n");
+  }
+  if (!accelero_ok)
+  {
+    send_msg("WARNING: accelerometer init failed\r\n");
+  }
+}
+
 
 /* USER CODE END 4 */
 
