@@ -35,6 +35,7 @@
 #include "stm32f4_discovery.h"
 #include "stm32f4_discovery_accelerometer.h"
 #include <string.h> // to use memcpy, strlen, strcmp 
+#include <stdio.h>  // to use sprintf
 /* USER CODE END Includes */
 
 /* Private typedef -----------------------------------------------------------*/
@@ -62,6 +63,17 @@ typedef struct
 // Size of the buffer used to send messages to the PC
 #define TX_BUFFER_SIZE 128
 
+// TIM10 counts at 10 kHz (168 MHz / 16800) -> 1 tick = 0.1 ms
+#define PWM_TICK_HZ 10000U
+
+// Min 2 ticks: ARR = ticks - 1 must not be 0 (with ARR = 0 the timer stops counting).
+// Max 65536 ticks: TIM10 is 16-bit, so ARR can be at most 65535 (6.5 s)
+#define PWM_MIN_PHASE_TICKS 2U
+#define PWM_MAX_PHASE_TICKS 65536U
+
+#define PWM_NUM_FREQS  3
+#define PWM_NUM_DUTIES 3
+
 /* USER CODE END PD */
 
 /* Private macro -------------------------------------------------------------*/
@@ -73,16 +85,13 @@ typedef struct
 
 /* USER CODE BEGIN PV */
 const uint8_t ISR_FLAG_RX    = 0x01;  // Received data
-const uint8_t ISR_FLAG_TIM10 = 0x02;  // Timer 10 Period elapsed
+const uint8_t ISR_FLAG_TIM10 = 0x02;  // Timer 10 Period elapsed (Not used, beacuse we handled PWM in the interrupt of TIM10)
 const uint8_t ISR_FLAG_TIM11 = 0x04;  // Timer 11 Period elapsed
 
 // This is the only variable that we will modify both in the ISR and in the main loop
 // It has to be declared volatile to prevent the compiler from optimizing it out.
 volatile uint8_t isr_flags = 0;
 
-// Commands that we will receive from the PC
-//const uint8_t COMMAND_CHANGE_FREQ[] = "changefreq"; // Change the frequency
-//const uint8_t COMMAND_STOP[]        = "stop"; // Go to stop mode
 
 // Buffer for command
 static uint8_t line_ready_buffer[LINE_BUFFER_SIZE]; // Stable buffer for main
@@ -99,6 +108,27 @@ static uint8_t tx_buffer[TX_BUFFER_SIZE];
 
 // 1 if the accelerometer was initialized correctly
 static uint8_t accelero_ok = 0;
+
+
+// Possible PWM periods in timer ticks: slow 1 Hz, medium 2 Hz, fast 4 Hz
+static const uint32_t PWM_PERIODS[PWM_NUM_FREQS] = {10000, 5000, 2500};
+
+// Possible PWM duty cycles in percent
+static const uint8_t PWM_DUTIES[PWM_NUM_DUTIES] = {25, 50, 75};
+
+// Current PWM settings (only used in the main loop)
+static uint8_t  pwm_freq_idx = 0;      // index in PWM_PERIODS (start: 1 Hz)
+static uint8_t  pwm_duty_idx = 1;      // index in PWM_DUTIES  (start: 50%)
+static uint32_t pwm_period_ticks = 0;  // current period; also set by pwmman
+
+// Shared between main loop and TIM10 interrupt -> volatile
+static volatile uint32_t pwm_on_ticks  = 0;  // duration of the HIGH phase
+static volatile uint32_t pwm_off_ticks = 0;  // duration of the LOW phase
+static volatile uint8_t  pwm_level     = 0;  // current PWM output: 1 = HIGH (LED ON)
+
+
+
+
 
 /* USER CODE END PV */
 
@@ -135,7 +165,11 @@ void cmd_mute(void);
 void cmd_unmute(void);
 void cmd_help(void);
 
-
+// PWM helpers
+void pwm_init(void);
+void pwm_apply(void);
+void pwm_report(void);
+void led_blink_write(uint8_t on);
 /* USER CODE END PFP */
 
 /* Private user code ---------------------------------------------------------*/
@@ -208,10 +242,10 @@ int main(void)
   // Start the audio codec and the sine wave.
   // In the template this was only called after waking up from stop mode
   init_codec_and_play();
-
+  
   // Initialize the accelerometer (the BSP detects LIS3DSH or LIS302DL)
   accelero_ok = (BSP_ACCELERO_Init() == ACCELERO_OK);
-
+  pwm_init();
   /* USER CODE END 2 */
 
   /* Infinite loop */
@@ -459,11 +493,129 @@ void go_to_stop()
 }
 
 
-// command handlers
-void cmd_stop(void)       { go_to_stop(); }
+
+/* ---------------- PWM helpers ---------------- */
+
+/**
+* @brief Turn LED BLINK (blue LED) ON or OFF
+*/
+void led_blink_write(uint8_t on)
+{
+  HAL_GPIO_WritePin(LED_Blue_GPIO_Port, LED_Blue_Pin, on ? GPIO_PIN_SET : GPIO_PIN_RESET);
+}
+
+/**
+* @brief Compute ON/OFF durations from the current period and duty,
+*        and apply them to TIM10 immediately.
+*        This is the ONLY function that changes the PWM timing
+*        (Step 5 will also update the audio frequency from here).
+*/
+void pwm_apply(void)
+{
+  uint32_t on  = pwm_period_ticks * PWM_DUTIES[pwm_duty_idx] / 100;
+  uint32_t off = pwm_period_ticks - on;
+
+  // Keep both phases inside the limits the 16-bit timer can handle
+  if (on  < PWM_MIN_PHASE_TICKS) on  = PWM_MIN_PHASE_TICKS;
+  if (on  > PWM_MAX_PHASE_TICKS) on  = PWM_MAX_PHASE_TICKS;
+  if (off < PWM_MIN_PHASE_TICKS) off = PWM_MIN_PHASE_TICKS;
+  if (off > PWM_MAX_PHASE_TICKS) off = PWM_MAX_PHASE_TICKS;
+
+  // Critical section: the TIM10 interrupt must not run while we update
+  // on/off/ARR/CNT, otherwise it could use half-updated values
+  __disable_irq();
+  pwm_on_ticks  = on;
+  pwm_off_ticks = off;
+  // Restart the current phase with its new duration. Resetting CNT to 0
+  // guarantees CNT < ARR; otherwise, if CNT were already above the new ARR,
+  // the counter would run up to 65535 before wrapping (up to 6.5 s glitch)
+  __HAL_TIM_SET_AUTORELOAD(&htim10, (pwm_level ? on : off) - 1);
+  __HAL_TIM_SET_COUNTER(&htim10, 0);
+  __enable_irq();
+}
+
+/**
+* @brief send the current PWM settings to the PC
+*/
+void pwm_report(void)
+{
+  char msg[64];
+  // Frequency in hundredths of Hz, to print 2 decimals without using float
+  uint32_t centi_hz = (PWM_TICK_HZ * 100U) / pwm_period_ticks;
+
+  snprintf(msg, sizeof(msg), "PWM: freq %lu.%02lu Hz, duty %u%%\r\n",
+           centi_hz / 100, centi_hz % 100, (unsigned)PWM_DUTIES[pwm_duty_idx]);
+  send_msg(msg);
+}
+
+/**
+* @brief Initial PWM configuration and start of TIM10
+*/
+void pwm_init(void)
+{
+  pwm_period_ticks = PWM_PERIODS[pwm_freq_idx];
+
+  // Start with the HIGH phase: LED ON
+  pwm_level = 1;
+  led_blink_write(1);
+  pwm_apply();
+
+  // Clear a possible pending update flag left by the timer initialization,
+  // so the first interrupt comes after a full ON phase and not immediately
+  __HAL_TIM_CLEAR_FLAG(&htim10, TIM_FLAG_UPDATE);
+  HAL_TIM_Base_Start_IT(&htim10);
+}
+
+/**
+* @brief [Step 3] Timer period elapsed callback (called by HAL in interrupt context)
+*/
+void HAL_TIM_PeriodElapsedCallback(TIM_HandleTypeDef *htim)
+{
+  if (htim->Instance == TIM10)
+  {
+    // PWM (guide 1.4.1): time-critical, so it is done here and not in the main loop.
+    // 1) switch to the other phase
+    pwm_level = !pwm_level;
+    // 2) drive LED BLINK (Step 4 will do this only in PWM mode)
+    led_blink_write(pwm_level);
+    // 3) the new ARR sets how long the phase that just started will last.
+    //    CNT has just restarted from 0, so it is always below the new ARR.
+    __HAL_TIM_SET_AUTORELOAD(htim, (pwm_level ? pwm_on_ticks : pwm_off_ticks) - 1);
+  }
+}
+
+// ---------------------- command handlers ----------------------------------
+
+
+/**
+* @brief Command: go to the next PWM frequency (slow -> medium -> fast)
+*/
+void cmd_changefreq(void)
+{
+  pwm_freq_idx = (pwm_freq_idx + 1) % PWM_NUM_FREQS;
+  pwm_period_ticks = PWM_PERIODS[pwm_freq_idx];
+  pwm_apply();
+  pwm_report();
+}
+
+/**
+* @brief Command: go to the next PWM duty cycle (25 -> 50 -> 75 %)
+*/
+void cmd_changedut(void)
+{
+  pwm_duty_idx = (pwm_duty_idx + 1) % PWM_NUM_DUTIES;
+  pwm_apply();
+  pwm_report();
+}
+
+void cmd_stop(void)       
+{
+   go_to_stop(); 
+}
+
+
+
 void cmd_standby(void)    { not_implemented(); }  
-void cmd_changefreq(void) { not_implemented(); }
-void cmd_changedut(void)  { not_implemented(); }  
 void cmd_pwmman(void)     { not_implemented(); }  
 void cmd_ledpwm(void)     { not_implemented(); }  
 void cmd_ledman(void)     { not_implemented(); }  
