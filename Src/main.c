@@ -266,7 +266,8 @@ void acc_leds_show(int8_t axis);
 void handle_timer11(void);
 void cmd_accval(void);
 
-
+// Wait until the last USB message is completely sent
+void send_wait_done(uint32_t timeout_ms);
 
 /* USER CODE END PFP */
 
@@ -562,6 +563,25 @@ void send_msg(const char *msg)
   CDC_Transmit_FS(tx_buffer, len);
 }
 
+/**
+* @brief Wait (max timeout_ms) until the last USB transmission is finished.
+* Needed before stop/standby: there the USB clock stops, and a message
+* still in progress would be lost.
+*/
+void send_wait_done(uint32_t timeout_ms)
+{
+  USBD_CDC_HandleTypeDef *hcdc = (USBD_CDC_HandleTypeDef *)hUsbDeviceFS.pClassData;
+  if (hcdc == NULL)
+  {
+    return;  // USB not connected
+  }
+  uint32_t start = HAL_GetTick();
+  while ((hcdc->TxState != 0) && (HAL_GetTick() - start < timeout_ms))
+  {
+  }
+}
+
+
 void leds_all_off(void)
 {
   HAL_GPIO_WritePin(GPIOD, LED_Green_Pin | LED_Orange_Pin | LED_Red_Pin | LED_Blue_Pin,
@@ -570,34 +590,50 @@ void leds_all_off(void)
 
 
 /**
-* @brief Common reply for commands that are not done yet
-*/
-static void not_implemented(void)
-{
-  send_msg("Not implemented yet\r\n");
-}
-
-
-/**
 * @brief Go to stop mode
+* Completed: message to the PC, USB disconnect/reconnect, pwmman cancel,
+* LED BLINK restore, wake-up press ignored, low-power regulator.
 * @retval None
 */
 void go_to_stop()
-
 {
-  // TODO: Make sure all user LEDS are off
+  // Tell the PC, and wait until the message is really sent:
+  // in stop mode the USB clock is stopped
+  send_msg("Entering STOP mode: press the USER button to wake up\r\n");
+  send_wait_done(100);
+
+  // Cancel a pending pwmman: the wake-up press must not start a measurement
+  if (pwmman_state != PWMMAN_IDLE)
+  {
+    HAL_TIM_Base_Stop(&htim2);
+    pwmman_state = PWMMAN_IDLE;
+  }
+
+  // [Step 2] All user LEDs off before stop mode
+  leds_all_off();
+
   // To avoid noise during stop mode
   cs43l22_stop();
 
   // Required otherwise the audio wont work after wakeup
   HAL_I2S_DeInit(&hi2s3);
 
+  // Disconnect USB cleanly (the PC sees the board as unplugged).
+  // Without this, the host resets the port while we sleep and the USB
+  // stack misses it, so the serial connection would not work after wake-up
+  USBD_DeInit(&hUsbDeviceFS);
+
   // We disable the systick interrupt before going to stop (1ms tick)
   // Otherwise we would be woken up every 1ms
   HAL_SuspendTick();
-  leds_all_off();
 
-  HAL_PWR_EnterSTOPMode(PWR_MAINREGULATOR_ON, PWR_SLEEPENTRY_WFI);
+  // PWR_STOPENTRY_WFI is the correct macro for stop mode (the template used
+  // PWR_SLEEPENTRY_WFI: same value, but meant for sleep mode).
+  // Low-power regulator: lower consumption in stop, slightly longer wake-up
+  HAL_PWR_EnterSTOPMode(PWR_LOWPOWERREGULATOR_ON, PWR_STOPENTRY_WFI);
+
+  // ---------- Woken up by the user button (EXTI0) ----------
+  // The EXTI callback has already run here, so ISR_FLAG_BUTTON is set
 
   // We need to reconfigure the system clock after waking up.
   // After exiting from stop mode, the system clock is reset to the default
@@ -606,10 +642,37 @@ void go_to_stop()
   SystemClock_Config();
   HAL_ResumeTick();
 
+  // Reconnect USB: the PC enumerates the board again (same COM port).
+  // Also drop any half-received command from before the stop
+  MX_USB_DEVICE_Init();
+  line_len = 0;
+
   // Required otherwise the audio wont work after wakeup
   MX_I2S3_Init();
 
+  // Restart audio (init_codec_and_play() also restores the mute state, Step 5)
   init_codec_and_play();
+
+  // Restore LED BLINK according to its mode
+  __disable_irq();
+  if (led_mode == LED_MODE_PWM)
+  {
+    led_blink_write(pwm_level);
+  }
+  else
+  {
+    led_blink_write(led_manual_state);
+  }
+  __enable_irq();
+  // The accelerometer LEDs come back by themselves at the next 10 ms reading
+  // (TIM11 was only frozen during stop and keeps running now)
+
+  // Ignore the wake-up press: set the debounced state to the real
+  // pin level, so handle_button() sees "no change" for this press.
+  // Its release will then be a normal release, which does nothing.
+  button_state = (HAL_GPIO_ReadPin(B1_USER_GPIO_Port, B1_USER_Pin) == GPIO_PIN_SET);
+  button_last_edge_ms = HAL_GetTick();
+  clear_isr_flag(ISR_FLAG_BUTTON);
 }
 
 
@@ -1156,7 +1219,29 @@ void cmd_pwmman(void)
   send_msg("pwmman: hold the user button for the desired PWM period\r\n");
 }
 
-void cmd_standby(void)    { not_implemented(); }  
+/**
+* @brief Command: enter standby mode (wake up with the RESET button)
+*/
+void cmd_standby(void)
+{
+  send_msg("Entering STANDBY mode: press RESET to wake up\r\n");
+  send_wait_done(100);
+
+  leds_all_off();
+
+  // Mute and power down the codec output, to avoid noise while
+  // the MCU pins become floating in standby
+  cs43l22_stop();
+
+  // Clear the wake-up flag: if it is still set from an earlier event,
+  // the MCU would leave standby immediately
+  __HAL_PWR_CLEAR_FLAG(PWR_FLAG_WU);
+
+  HAL_PWR_EnterSTANDBYMode();
+
+  // Never reached: waking up from standby is a reset,
+  // the program restarts from main() with all variables re-initialized
+}
 
  
 
