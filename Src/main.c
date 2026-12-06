@@ -47,6 +47,14 @@ typedef struct
   const char *name;
   void (*handler)(void);
 } command_t;
+
+
+// Who controls LED BLINK
+typedef enum
+{
+  LED_MODE_PWM = 0,  // LED follows the PWM signal (TIM10 interrupt)
+  LED_MODE_MANUAL    // LED controlled by ledon/ledoff commands and the user button
+} led_mode_t;
 /* USER CODE END PTD */
 
 /* Private define ------------------------------------------------------------*/
@@ -74,6 +82,8 @@ typedef struct
 #define PWM_NUM_FREQS  3
 #define PWM_NUM_DUTIES 3
 
+// Defining deboune interval
+#define BUTTON_DEBOUNCE_MS 30U
 /* USER CODE END PD */
 
 /* Private macro -------------------------------------------------------------*/
@@ -87,6 +97,7 @@ typedef struct
 const uint8_t ISR_FLAG_RX    = 0x01;  // Received data
 const uint8_t ISR_FLAG_TIM10 = 0x02;  // Timer 10 Period elapsed (Not used, beacuse we handled PWM in the interrupt of TIM10)
 const uint8_t ISR_FLAG_TIM11 = 0x04;  // Timer 11 Period elapsed
+const uint8_t ISR_FLAG_BUTTON = 0x08;  // User button pressed or released
 
 // This is the only variable that we will modify both in the ISR and in the main loop
 // It has to be declared volatile to prevent the compiler from optimizing it out.
@@ -127,7 +138,15 @@ static volatile uint32_t pwm_off_ticks = 0;  // duration of the LOW phase
 static volatile uint8_t  pwm_level     = 0;  // current PWM output: 1 = HIGH (LED ON)
 
 
+// LED BLINK mode. Read by the TIM10 interrupt -> volatile
+static volatile led_mode_t led_mode = LED_MODE_PWM;
 
+// LED BLINK state in manual mode (1 = ON)
+static uint8_t led_manual_state = 0;
+
+// Debounced state of the user button (1 = pressed) and time of last accepted edge
+static uint8_t  button_state = 0;
+static uint32_t button_last_edge_ms = 0;
 
 
 /* USER CODE END PV */
@@ -170,6 +189,16 @@ void pwm_init(void);
 void pwm_apply(void);
 void pwm_report(void);
 void led_blink_write(uint8_t on);
+
+
+// LED modes and user button
+void led_manual_set(uint8_t on);
+void handle_button(void);
+void on_button_press(void);
+void on_button_release(void);
+void clear_isr_flag(uint8_t flag);
+
+
 /* USER CODE END PFP */
 
 /* Private user code ---------------------------------------------------------*/
@@ -262,9 +291,16 @@ int main(void)
     // This is needed for the UART transmission
     if (isr_flags & ISR_FLAG_RX)
     {
-      isr_flags &= ~ISR_FLAG_RX;
+      clear_isr_flag(ISR_FLAG_RX);
       handle_new_line();
     }
+
+    if (isr_flags & ISR_FLAG_BUTTON)
+    {
+      clear_isr_flag(ISR_FLAG_BUTTON);
+      handle_button();
+    }
+
     /* USER CODE END WHILE */
 
     /* USER CODE BEGIN 3 */
@@ -494,7 +530,7 @@ void go_to_stop()
 
 
 
-/* ---------------- PWM helpers ---------------- */
+/* ------------------------------------------ PWM helpers --------------------------------------------- */
 
 /**
 * @brief Turn LED BLINK (blue LED) ON or OFF
@@ -565,9 +601,13 @@ void pwm_init(void)
   __HAL_TIM_CLEAR_FLAG(&htim10, TIM_FLAG_UPDATE);
   HAL_TIM_Base_Start_IT(&htim10);
 }
+// ------------------------------------------ END of PWM helpers ---------------------------------------------
+
+// ------------------------------------------ ISRs ---------------------------------------------
+
 
 /**
-* @brief [Step 3] Timer period elapsed callback (called by HAL in interrupt context)
+* @brief Timer period elapsed callback (called by HAL in interrupt context)
 */
 void HAL_TIM_PeriodElapsedCallback(TIM_HandleTypeDef *htim)
 {
@@ -576,15 +616,123 @@ void HAL_TIM_PeriodElapsedCallback(TIM_HandleTypeDef *htim)
     // PWM (guide 1.4.1): time-critical, so it is done here and not in the main loop.
     // 1) switch to the other phase
     pwm_level = !pwm_level;
-    // 2) drive LED BLINK (Step 4 will do this only in PWM mode)
-    led_blink_write(pwm_level);
+    // 2) drive LED BLINK according to the mode
+    if (led_mode == LED_MODE_PWM)
+    {
+      led_blink_write(pwm_level);
+    }
     // 3) the new ARR sets how long the phase that just started will last.
     //    CNT has just restarted from 0, so it is always below the new ARR.
     __HAL_TIM_SET_AUTORELOAD(htim, (pwm_level ? pwm_on_ticks : pwm_off_ticks) - 1);
   }
 }
 
-// ---------------------- command handlers ----------------------------------
+
+/**
+* @brief  EXTI callback (interrupt context): only set the flag
+*/
+void HAL_GPIO_EXTI_Callback(uint16_t GPIO_Pin)
+{
+  if (GPIO_Pin == B1_USER_Pin)
+  {
+    isr_flags |= ISR_FLAG_BUTTON;
+  }
+}
+
+
+
+// ------------------------------------------ END oF ISRs ---------------------------------------------
+
+
+// ------------------------------------------ LED modes and user button ---------------------------------------------
+
+
+/**
+* @brief Clear one bit of isr_flags safely.
+* "isr_flags &= ~flag" is a read-modify-write (3 instructions). If an interrupt
+* sets another flag between our read and our write, our write would erase it
+* and that interrupt would be lost. Disabling interrupts makes it atomic.
+*/
+void clear_isr_flag(uint8_t flag)
+{
+  __disable_irq();
+  isr_flags &= ~flag;
+  __enable_irq();
+}
+
+/**
+* @brief Set LED BLINK in manual mode and remember its state
+*/
+void led_manual_set(uint8_t on)
+{
+  led_manual_state = on;
+  led_blink_write(on);
+}
+
+
+/**
+* @brief Main-loop handling of a button edge, with debouncing.
+* Reads the real pin level and generates one "press" or "release" event
+* only when the level really changed and the previous accepted edge is
+* older than BUTTON_DEBOUNCE_MS.
+*/
+void handle_button(void)
+{
+  // The button connects PA0 to VDD: pressed = HIGH
+  uint8_t level = (HAL_GPIO_ReadPin(B1_USER_GPIO_Port, B1_USER_Pin) == GPIO_PIN_SET);
+  uint32_t now = HAL_GetTick();
+
+  // Too close to the last accepted edge: it is a bounce, ignore it
+  if (now - button_last_edge_ms < BUTTON_DEBOUNCE_MS)
+  {
+    return;
+  }
+
+  // No real change of state (e.g. we read the pin in the middle of a bounce)
+  if (level == button_state)
+  {
+    return;
+  }
+
+  button_last_edge_ms = now;
+  button_state = level;
+
+  if (level)
+  {
+    on_button_press();
+  }
+  else
+  {
+    on_button_release();
+  }
+}
+
+/**
+* @brief Called once per real button press
+*/
+void on_button_press(void)
+{
+  // Step 7: if pwmman is waiting, start measuring here
+
+  if (led_mode == LED_MODE_MANUAL)
+  {
+    led_manual_set(!led_manual_state);  // toggle LED BLINK
+    send_msg(led_manual_state ? "Button: LED BLINK ON\r\n" : "Button: LED BLINK OFF\r\n");
+  }
+}
+
+/**
+* @brief Called once per real button release
+*/
+void on_button_release(void)
+{
+  // Step 7: if pwmman is measuring, stop and compute the new frequency here
+}
+
+
+// ------------------------------------------ END of LED modes and user button ---------------------------------------------
+
+// -------------------------------------------- command handlers -------------------------------------------------------
 
 
 /**
@@ -613,14 +761,67 @@ void cmd_stop(void)
    go_to_stop(); 
 }
 
+void cmd_ledpwm(void)     
+{
+  // Critical section: the TIM10 ISR must not toggle pwm_level between
+  // setting the mode and copying pwm_level to the LED
+  __disable_irq();
+  led_mode = LED_MODE_PWM;
+  led_blink_write(pwm_level);  // show the current PWM level immediately
+  __enable_irq();
+
+  send_msg("LED BLINK: PWM mode\r\n"); 
+}
+
+
+void cmd_ledman(void)
+{
+  // First change the mode: from now on the TIM10 ISR does not touch the LED
+  led_mode = LED_MODE_MANUAL;
+
+  // Keep the LED as it is right now, so there is no visible jump
+  led_manual_state = (HAL_GPIO_ReadPin(LED_Blue_GPIO_Port, LED_Blue_Pin) == GPIO_PIN_SET);
+
+  send_msg(led_manual_state ? "LED BLINK: manual mode (ON)\r\n"
+                            : "LED BLINK: manual mode (OFF)\r\n");
+}
+
+
+/**
+* @brief  Command: turn LED BLINK ON (manual mode only)
+*/
+void cmd_ledon(void)
+{
+  if (led_mode != LED_MODE_MANUAL)
+  {
+    send_msg("Error: LED BLINK is in PWM mode, send 'ledman' first\r\n");
+    return;
+  }
+  led_manual_set(1);
+  send_msg("LED BLINK: ON\r\n");
+}
+
+/**
+* @brief  Command: turn LED BLINK OFF (manual mode only)
+*/
+void cmd_ledoff(void)
+{
+  if (led_mode != LED_MODE_MANUAL)
+  {
+    send_msg("Error: LED BLINK is in PWM mode, send 'ledman' first\r\n");
+    return;
+  }
+  led_manual_set(0);
+  send_msg("LED BLINK: OFF\r\n");
+}
 
 
 void cmd_standby(void)    { not_implemented(); }  
 void cmd_pwmman(void)     { not_implemented(); }  
-void cmd_ledpwm(void)     { not_implemented(); }  
-void cmd_ledman(void)     { not_implemented(); }  
-void cmd_ledon(void)      { not_implemented(); }  
-void cmd_ledoff(void)     { not_implemented(); }  
+
+ 
+
+ 
 void cmd_accon(void)      { not_implemented(); }  
 void cmd_accoff(void)     { not_implemented(); }  
 void cmd_mute(void)       { not_implemented(); }  
