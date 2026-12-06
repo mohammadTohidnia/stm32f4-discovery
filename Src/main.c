@@ -84,6 +84,29 @@ typedef enum
 
 // Defining deboune interval
 #define BUTTON_DEBOUNCE_MS 30U
+
+
+
+// Audio
+// Real I2S sampling rate: CubeMX asks for 48 kHz, but with a 96 MHz I2S clock
+// the closest it can produce is 46.875 kHz 
+#define AUDIO_FS_HZ      46875U
+// Stereo frames (L+R pairs) in the circular DMA buffer.
+// 46875 / 1875 = 25 -> the buffer holds a whole number of periods
+// of any multiple of 25 Hz, so the loop has no jump (no buzz)
+#define AUDIO_FRAMES     1875U
+#define AUDIO_STEP_HZ    (AUDIO_FS_HZ / AUDIO_FRAMES)  // 25 Hz resolution
+// 1 Hz of PWM -> 1000 Hz of audio
+#define AUDIO_SCALE      1000U
+// Limits of the audio frequency (pwmman can give very long/short periods)
+#define AUDIO_MIN_HZ     100U
+#define AUDIO_MAX_HZ     8000U
+#define AUDIO_AMPLITUDE  10000.0f
+#define TWO_PI_F         6.28318530718f
+
+
+
+
 /* USER CODE END PD */
 
 /* Private macro -------------------------------------------------------------*/
@@ -108,7 +131,15 @@ volatile uint8_t isr_flags = 0;
 static uint8_t line_ready_buffer[LINE_BUFFER_SIZE]; // Stable buffer for main
 
 // Audio buffer
-int16_t buffer_audio[2 * AUDIO_BUFFER_LENGTH];
+// Audio buffer:  AUDIO_FRAMES stereo frames (L, R, L, R, ...)
+int16_t buffer_audio[2 * AUDIO_FRAMES];
+
+//  Number of sine periods currently in buffer_audio (0 = not filled yet).
+// Audio frequency = audio_periods * AUDIO_STEP_HZ
+static uint32_t audio_periods = 0;
+
+//  1 if the user sent "mute"
+static uint8_t audio_muted = 0;
 
 
 // Needed by send_msg() to check whether USB is ready / busy
@@ -199,6 +230,10 @@ void on_button_release(void);
 void clear_isr_flag(uint8_t flag);
 
 
+// Audio
+void audio_update_freq(void);
+uint32_t audio_freq_hz(void);
+
 /* USER CODE END PFP */
 
 /* Private user code ---------------------------------------------------------*/
@@ -267,14 +302,14 @@ int main(void)
   /* USER CODE BEGIN 2 */
   // All user LEDs start OFF
   leds_all_off();
-
+  pwm_init();
   // Start the audio codec and the sine wave.
   // In the template this was only called after waking up from stop mode
   init_codec_and_play();
   
   // Initialize the accelerometer (the BSP detects LIS3DSH or LIS302DL)
   accelero_ok = (BSP_ACCELERO_Init() == ACCELERO_OK);
-  pwm_init();
+
   /* USER CODE END 2 */
 
   /* Infinite loop */
@@ -432,13 +467,14 @@ void handle_new_line()
 void init_codec_and_play()
 {
   cs43l22_init();
-  // sine signal
-  for(int i = 0; i < AUDIO_BUFFER_LENGTH;i++)
+  cs43l22_play(buffer_audio, 2 * AUDIO_FRAMES);  // size = number of 16-bit samples
+
+  // cs43l22_play() always unmutes the codec: restore the user's choice
+  // (important after waking up from stop mode)
+  if (audio_muted)
   {
-    buffer_audio[2 * i] = 10000 * sin(2 * 3.14 * SLOW_SIN_FREQ * i / SAMPLING_RATE);
-    buffer_audio[2 * i + 1] = 10000 * sin(2 * 3.14 * SLOW_SIN_FREQ * i / SAMPLING_RATE);
+    cs43l22_mute();
   }
-  cs43l22_play(buffer_audio, 2 * AUDIO_BUFFER_LENGTH);
 }
 
 
@@ -568,6 +604,9 @@ void pwm_apply(void)
   __HAL_TIM_SET_AUTORELOAD(&htim10, (pwm_level ? on : off) - 1);
   __HAL_TIM_SET_COUNTER(&htim10, 0);
   __enable_irq();
+
+  // The audio frequency follows the PWM frequency
+  audio_update_freq();
 }
 
 /**
@@ -575,12 +614,13 @@ void pwm_apply(void)
 */
 void pwm_report(void)
 {
-  char msg[64];
+  char msg[80];
   // Frequency in hundredths of Hz, to print 2 decimals without using float
   uint32_t centi_hz = (PWM_TICK_HZ * 100U) / pwm_period_ticks;
 
-  snprintf(msg, sizeof(msg), "PWM: freq %lu.%02lu Hz, duty %u%%\r\n",
-           centi_hz / 100, centi_hz % 100, (unsigned)PWM_DUTIES[pwm_duty_idx]);
+  snprintf(msg, sizeof(msg), "PWM: freq %lu.%02lu Hz, duty %u%%, audio %lu Hz\r\n",
+           centi_hz / 100, centi_hz % 100, (unsigned)PWM_DUTIES[pwm_duty_idx],
+           audio_freq_hz());
   send_msg(msg);
 }
 
@@ -602,6 +642,56 @@ void pwm_init(void)
   HAL_TIM_Base_Start_IT(&htim10);
 }
 // ------------------------------------------ END of PWM helpers ---------------------------------------------
+
+
+/* ------------------------------ Audio Helpers ------------------------------------- */
+
+/**
+* @brief Actua l audio frequency in Hz (multiple of AUDIO_STEP_HZ)
+*/
+uint32_t audio_freq_hz(void)
+{
+  return audio_periods * AUDIO_STEP_HZ;
+}
+
+/**
+* @brief Compu te the audio frequency from the PWM period and,
+*        if it changed, rewrite the sine in buffer_audio.
+* The DMA keeps running: the buffer length never changes, only its content.
+*/
+void audio_update_freq(void)
+{
+  if (pwm_period_ticks == 0)
+  {
+    return;  // PWM not configured yet
+  }
+
+  // Wanted audio frequency = PWM frequency * 1000 = (10000 / period) * 1000
+  uint32_t f = (PWM_TICK_HZ * AUDIO_SCALE) / pwm_period_ticks;
+  if (f < AUDIO_MIN_HZ) f = AUDIO_MIN_HZ;
+  if (f > AUDIO_MAX_HZ) f = AUDIO_MAX_HZ;
+
+  // Whole number of periods in the buffer (rounded to the nearest 25 Hz)
+  uint32_t periods = (f + AUDIO_STEP_HZ / 2) / AUDIO_STEP_HZ;
+  if (periods == audio_periods)
+  {
+    return;  // same tone as now (e.g. only the duty cycle changed)
+  }
+  audio_periods = periods;
+
+  for (uint32_t i = 0; i < AUDIO_FRAMES; i++)
+  {
+    // Position inside the current period, kept in [0, AUDIO_FRAMES) for float precision
+    uint32_t phase = (periods * i) % AUDIO_FRAMES;
+    int16_t sample = (int16_t)(AUDIO_AMPLITUDE *
+                               sinf(TWO_PI_F * (float)phase / (float)AUDIO_FRAMES));
+    buffer_audio[2 * i]     = sample;  // left channel
+    buffer_audio[2 * i + 1] = sample;  // right channel
+  }
+}
+
+// ------------------------------------------ END of Audio Helpers ---------------------------------------------
+
 
 // ------------------------------------------ ISRs ---------------------------------------------
 
@@ -815,6 +905,33 @@ void cmd_ledoff(void)
   send_msg("LED BLINK: OFF\r\n");
 }
 
+/**
+* @brief  Command: mute the audio signal
+*/
+void cmd_mute(void)
+{
+  audio_muted = 1;
+  if (cs43l22_mute() != HAL_OK)
+  {
+    send_msg("Error: audio codec not responding (I2C)\r\n");
+    return;
+  }
+  send_msg("Audio: muted\r\n");
+}
+
+/**
+* @brief  Command: un-mute the audio signal
+*/
+void cmd_unmute(void)
+{
+  audio_muted = 0;
+  if (cs43l22_unmute() != HAL_OK)
+  {
+    send_msg("Error: audio codec not responding (I2C)\r\n");
+    return;
+  }
+  send_msg("Audio: unmuted\r\n");
+}
 
 void cmd_standby(void)    { not_implemented(); }  
 void cmd_pwmman(void)     { not_implemented(); }  
@@ -824,8 +941,7 @@ void cmd_pwmman(void)     { not_implemented(); }
  
 void cmd_accon(void)      { not_implemented(); }  
 void cmd_accoff(void)     { not_implemented(); }  
-void cmd_mute(void)       { not_implemented(); }  
-void cmd_unmute(void)     { not_implemented(); }  
+
 
 /**
 * @brief [Step 2] Print the list of available commands
