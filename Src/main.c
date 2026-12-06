@@ -1233,9 +1233,22 @@ void cmd_standby(void)
   // the MCU pins become floating in standby
   cs43l22_stop();
 
+  // Stop the periodic interrupt sources: if an interrupt is pending
+  // exactly when WFI runs, the MCU does not enter standby and WFI just returns
+  HAL_SuspendTick();
+  HAL_TIM_Base_Stop_IT(&htim10);
+  HAL_TIM_Base_Stop_IT(&htim11);
+
   // Clear the wake-up flag: if it is still set from an earlier event,
   // the MCU would leave standby immediately
   __HAL_PWR_CLEAR_FLAG(PWR_FLAG_WU);
+
+  // Retry until standby is really entered (e.g. a USB interrupt arrived)
+  while (1)
+  {
+    HAL_PWR_EnterSTANDBYMode();
+  }
+  // Never reached: waking up from standby is a reset
 
   HAL_PWR_EnterSTANDBYMode();
 
