@@ -61,12 +61,6 @@ typedef enum
 /* USER CODE BEGIN PD */
 #define LINE_BUFFER_SIZE 256
 
-// macros to define the sine signal
-#define FAST_SIN_FREQ 1000
-#define SLOW_SIN_FREQ 500
-
-#define SAMPLING_RATE 48000
-#define AUDIO_BUFFER_LENGTH (SAMPLING_RATE / SLOW_SIN_FREQ)
 
 // Size of the buffer used to send messages to the PC
 #define TX_BUFFER_SIZE 128
@@ -105,7 +99,8 @@ typedef enum
 #define TWO_PI_F         6.28318530718f
 
 
-
+// The 3 LEDs used by the accelerometer (all on port D)
+#define ACC_LEDS_MASK (LED_Green_Pin | LED_Orange_Pin | LED_Red_Pin)
 
 /* USER CODE END PD */
 
@@ -180,6 +175,16 @@ static uint8_t  button_state = 0;
 static uint32_t button_last_edge_ms = 0;
 
 
+// 1 when accelerometer readings are enabled (TIM11 running)
+static uint8_t acc_enabled = 0;
+
+// Last accelerometer reading in mg: [0] = X, [1] = Y, [2] = Z
+static int16_t acc_xyz[3] = {0, 0, 0};
+
+// LED associated with each axis: X = green, Y = orange, Z = red
+static const uint16_t ACC_LED_PINS[3] = {LED_Green_Pin, LED_Orange_Pin, LED_Red_Pin};
+
+
 /* USER CODE END PV */
 
 /* Private function prototypes -----------------------------------------------*/
@@ -234,6 +239,15 @@ void clear_isr_flag(uint8_t flag);
 void audio_update_freq(void);
 uint32_t audio_freq_hz(void);
 
+// Accelerometer
+void acc_start(void);
+void acc_stop(void);
+void acc_leds_show(int8_t axis);
+void handle_timer11(void);
+void cmd_accval(void);
+
+
+
 /* USER CODE END PFP */
 
 /* Private user code ---------------------------------------------------------*/
@@ -257,6 +271,7 @@ static const command_t commands[] =
   {"mute",       cmd_mute},
   {"unmute",     cmd_unmute},
   {"help",       cmd_help},
+  {"accval",     cmd_accval},   // extra command: print last X/Y/Z reading
 };
 #define NUM_COMMANDS (sizeof(commands) / sizeof(commands[0]))
 
@@ -309,6 +324,11 @@ int main(void)
   
   // Initialize the accelerometer (the BSP detects LIS3DSH or LIS302DL)
   accelero_ok = (BSP_ACCELERO_Init() == ACCELERO_OK);
+  // Start periodic accelerometer readings (every 10 ms, TIM11)
+  if (accelero_ok){
+    acc_start();
+  }
+
 
   /* USER CODE END 2 */
 
@@ -335,6 +355,14 @@ int main(void)
       clear_isr_flag(ISR_FLAG_BUTTON);
       handle_button();
     }
+
+    // 10 ms elapsed: read the accelerometer and update the LEDs
+    if (isr_flags & ISR_FLAG_TIM11)
+    {
+      clear_isr_flag(ISR_FLAG_TIM11);
+      handle_timer11();
+    }
+
 
     /* USER CODE END WHILE */
 
@@ -701,6 +729,7 @@ void audio_update_freq(void)
 */
 void HAL_TIM_PeriodElapsedCallback(TIM_HandleTypeDef *htim)
 {
+  
   if (htim->Instance == TIM10)
   {
     // PWM (guide 1.4.1): time-critical, so it is done here and not in the main loop.
@@ -714,6 +743,12 @@ void HAL_TIM_PeriodElapsedCallback(TIM_HandleTypeDef *htim)
     // 3) the new ARR sets how long the phase that just started will last.
     //    CNT has just restarted from 0, so it is always below the new ARR.
     __HAL_TIM_SET_AUTORELOAD(htim, (pwm_level ? pwm_on_ticks : pwm_off_ticks) - 1);
+  }
+  // TIM11: 10 ms tick for the accelerometer. Only set the flag,
+  // the SPI reading is done in the main loop (guide section 1.3)
+  else if (htim->Instance == TIM11)
+  {
+    isr_flags |= ISR_FLAG_TIM11;
   }
 }
 
@@ -821,6 +856,78 @@ void on_button_release(void)
 
 
 // ------------------------------------------ END of LED modes and user button ---------------------------------------------
+
+
+/* ----------------------------------- Accelerometer ---------------------------------------- */
+
+/**
+* @brief  Light only the LED of the given axis (0 = X, 1 = Y, 2 = Z).
+*        axis = -1 turns all 3 accelerometer LEDs off.
+*/
+void acc_leds_show(int8_t axis)
+{
+  HAL_GPIO_WritePin(LED_Green_GPIO_Port, ACC_LEDS_MASK, GPIO_PIN_RESET);
+  if (axis >= 0)
+  {
+    HAL_GPIO_WritePin(LED_Green_GPIO_Port, ACC_LED_PINS[axis], GPIO_PIN_SET);
+  }
+}
+
+/**
+* @brief  Start the 10 ms readings
+*/
+void acc_start(void)
+{
+  acc_enabled = 1;
+  __HAL_TIM_SET_COUNTER(&htim11, 0);
+  __HAL_TIM_CLEAR_FLAG(&htim11, TIM_FLAG_UPDATE);  // no immediate stale interrupt
+  HAL_TIM_Base_Start_IT(&htim11);
+}
+
+/**
+* @brief  Stop the readings and turn the accelerometer LEDs off
+*/
+void acc_stop(void)
+{
+  HAL_TIM_Base_Stop_IT(&htim11);
+  acc_enabled = 0;
+  // A TIM11 interrupt may have set the flag just before we stopped the timer:
+  // clear it, otherwise the main loop would do one more reading and light an LED again
+  clear_isr_flag(ISR_FLAG_TIM11);
+  acc_leds_show(-1);
+}
+
+/**
+* @brief  Every 10 ms (main loop): read X/Y/Z and light the LED
+*        of the axis with the highest absolute value
+*/
+void handle_timer11(void)
+{
+  if (!acc_enabled)
+  {
+    return;
+  }
+
+  BSP_ACCELERO_GetXYZ(acc_xyz);
+
+  int8_t  axis = -1;  // -1 = no LED (all values are 0)
+  int32_t max  = 0;
+  for (int8_t i = 0; i < 3; i++)
+  {
+    // int32_t: abs(-32768) does not fit in an int16_t
+    int32_t a = (acc_xyz[i] < 0) ? -(int32_t)acc_xyz[i] : acc_xyz[i];
+    if (a > max)
+    {
+      max  = a;
+      axis = i;
+    }
+  }
+
+  acc_leds_show(axis);
+}
+
+
+// ----------------------------------- END of Accelerometer ----------------------------------------
 
 // -------------------------------------------- command handlers -------------------------------------------------------
 
@@ -933,14 +1040,56 @@ void cmd_unmute(void)
   send_msg("Audio: unmuted\r\n");
 }
 
+
+/**
+* @brief Command: enable accelerometer readings
+*/
+void cmd_accon(void)
+{
+  if (!accelero_ok)
+  {
+    send_msg("Error: accelerometer not available (init failed)\r\n");
+    return;
+  }
+  if (acc_enabled)
+  {
+    send_msg("Accelerometer: already ON\r\n");
+    return;
+  }
+  acc_start();
+  send_msg("Accelerometer: ON\r\n");
+}
+
+/**
+* @brief Command: disable accelerometer readings
+*/
+void cmd_accoff(void)
+{
+  acc_stop();
+  send_msg("Accelerometer: OFF\r\n");
+}
+
+/**
+* @brief Extra command: print the last reading (in mg)
+*/
+void cmd_accval(void)
+{
+  char msg[64];
+  if (!acc_enabled)
+  {
+    send_msg("Accelerometer is OFF\r\n");
+    return;
+  }
+  snprintf(msg, sizeof(msg), "ACC [mg]: X=%d Y=%d Z=%d\r\n",
+           acc_xyz[0], acc_xyz[1], acc_xyz[2]);
+  send_msg(msg);
+}
+
+
+
 void cmd_standby(void)    { not_implemented(); }  
 void cmd_pwmman(void)     { not_implemented(); }  
-
  
-
- 
-void cmd_accon(void)      { not_implemented(); }  
-void cmd_accoff(void)     { not_implemented(); }  
 
 
 /**
