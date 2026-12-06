@@ -55,6 +55,16 @@ typedef enum
   LED_MODE_PWM = 0,  // LED follows the PWM signal (TIM10 interrupt)
   LED_MODE_MANUAL    // LED controlled by ledon/ledoff commands and the user button
 } led_mode_t;
+
+// State of the manual PWM frequency setting (pwmman command)
+typedef enum
+{
+  PWMMAN_IDLE = 0,    // not active
+  PWMMAN_WAIT_PRESS,  // "pwmman" received, waiting for the button press
+  PWMMAN_MEASURING    // button held down, TIM2 is counting
+} pwmman_state_t;
+
+
 /* USER CODE END PTD */
 
 /* Private define ------------------------------------------------------------*/
@@ -101,6 +111,13 @@ typedef enum
 
 // The 3 LEDs used by the accelerometer (all on port D)
 #define ACC_LEDS_MASK (LED_Green_Pin | LED_Orange_Pin | LED_Red_Pin)
+
+// Limits for the period measured by pwmman, in 0.1 ms ticks.
+// TIM2 counts at 10 kHz (84 MHz / 8400), the same tick as TIM10,
+// so the measured count is directly the new PWM period
+#define PWMMAN_MIN_TICKS  500U    // 50 ms -> 20 Hz
+#define PWMMAN_MAX_TICKS  80000U  // 8 s   -> 0.125 Hz (75% ON = 6 s, below TIM10's 6.5 s limit)
+
 
 /* USER CODE END PD */
 
@@ -184,6 +201,9 @@ static int16_t acc_xyz[3] = {0, 0, 0};
 // LED associated with each axis: X = green, Y = orange, Z = red
 static const uint16_t ACC_LED_PINS[3] = {LED_Green_Pin, LED_Orange_Pin, LED_Red_Pin};
 
+
+// Current state of pwmman (only used in the main loop)
+static pwmman_state_t pwmman_state = PWMMAN_IDLE;
 
 /* USER CODE END PV */
 
@@ -837,7 +857,16 @@ void handle_button(void)
 */
 void on_button_press(void)
 {
-  // Step 7: if pwmman is waiting, start measuring here
+    // pwmman has priority over the manual LED toggle:
+  // start measuring how long the button is held
+  if (pwmman_state == PWMMAN_WAIT_PRESS)
+  {
+    __HAL_TIM_SET_COUNTER(&htim2, 0);
+    HAL_TIM_Base_Start(&htim2);  // no interrupt needed, we only read CNT
+    pwmman_state = PWMMAN_MEASURING;
+    send_msg("pwmman: measuring... release the button\r\n");
+    return;
+  }
 
   if (led_mode == LED_MODE_MANUAL)
   {
@@ -851,7 +880,38 @@ void on_button_press(void)
 */
 void on_button_release(void)
 {
-  // Step 7: if pwmman is measuring, stop and compute the new frequency here
+  //Only meaningful while pwmman is measuring
+  if (pwmman_state != PWMMAN_MEASURING)
+  {
+    return;
+  }
+
+  // Elapsed time in 0.1 ms ticks (TIM2 is 32-bit: no overflow for ~119 hours)
+  uint32_t ticks = __HAL_TIM_GET_COUNTER(&htim2);
+  HAL_TIM_Base_Stop(&htim2);
+  pwmman_state = PWMMAN_IDLE;
+
+  char msg[64];
+  snprintf(msg, sizeof(msg), "pwmman: button held %lu.%lu ms\r\n", ticks / 10, ticks % 10);
+  send_msg(msg);
+
+  // Keep the period inside what the PWM (16-bit TIM10) can generate
+  if (ticks < PWMMAN_MIN_TICKS)
+  {
+    ticks = PWMMAN_MIN_TICKS;
+    send_msg("pwmman: too short, using 50 ms\r\n");
+  }
+  else if (ticks > PWMMAN_MAX_TICKS)
+  {
+    ticks = PWMMAN_MAX_TICKS;
+    send_msg("pwmman: too long, using 8 s\r\n");
+  }
+
+  // The held time becomes the new PWM period (same 10 kHz tick as TIM10).
+  // pwm_apply() also updates the audio frequency
+  pwm_period_ticks = ticks;
+  pwm_apply();
+  pwm_report();
 }
 
 
@@ -1085,10 +1145,19 @@ void cmd_accval(void)
   send_msg(msg);
 }
 
-
+/**
+* @brief Command: set the PWM period by holding the user button
+*/
+void cmd_pwmman(void)
+{
+  // If a measurement was already running, cancel it and start again
+  HAL_TIM_Base_Stop(&htim2);
+  pwmman_state = PWMMAN_WAIT_PRESS;
+  send_msg("pwmman: hold the user button for the desired PWM period\r\n");
+}
 
 void cmd_standby(void)    { not_implemented(); }  
-void cmd_pwmman(void)     { not_implemented(); }  
+
  
 
 
